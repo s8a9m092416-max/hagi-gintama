@@ -1,0 +1,81 @@
+name: Import permitted official images
+on:
+  workflow_dispatch:
+    inputs:
+      permission_confirmed:
+        description: "I have permission to republish these official images in this public repository"
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: official-images
+  cancel-in-progress: false
+jobs:
+  import:
+    if: ${{ inputs.permission_confirmed }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and validate images
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, pathlib, urllib.request, urllib.parse, time
+          html = pathlib.Path('index.html').read_text(encoding='utf-8')
+          pictures = json.loads(re.search(r'const officialPictures=(\{[^\n]*\});', html).group(1))
+          urls = sorted({p[0] for items in pictures.values() for p in items})
+          count = 0
+          failed = []
+          for url in urls:
+              parsed = urllib.parse.urlsplit(url)
+              if parsed.scheme != 'https' or parsed.hostname != 'luface.jp' or '/img/' not in parsed.path:
+                  failed.append(url)
+                  continue
+              rel = pathlib.PurePosixPath(parsed.path.split('/img/', 1)[1])
+              if '..' in rel.parts or rel.is_absolute():
+                  failed.append(url)
+                  continue
+              dest = pathlib.Path('assets/official') / rel
+              def valid(data):
+                  return (dest.suffix.lower() == '.png' and data.startswith(b'\x89PNG\r\n\x1a\n')) or (dest.suffix.lower() in ('.jpg', '.jpeg') and data.startswith(b'\xff\xd8\xff'))
+              if dest.exists() and valid(dest.read_bytes()):
+                  count += 1
+                  continue
+              success = False
+              for candidate in dict.fromkeys([url, url.split('?')[0]]):
+                  try:
+                      request = urllib.request.Request(candidate, headers={'User-Agent': 'Hagi itinerary image import', 'Accept': 'image/png,image/jpeg,image/*'})
+                      with urllib.request.urlopen(request, timeout=20) as res:
+                          if urllib.parse.urlsplit(res.geturl()).hostname != 'luface.jp':
+                              raise ValueError('Unexpected redirect')
+                          data = res.read(10*1024*1024+1)
+                      if len(data) > 10*1024*1024 or not valid(data):
+                          raise ValueError('Response is not a supported image')
+                      dest.parent.mkdir(parents=True, exist_ok=True)
+                      dest.write_bytes(data)
+                      count += 1
+                      success = True
+                      print('OK:', dest)
+                      break
+                  except Exception as e:
+                      print('Download failed:', candidate, str(e))
+              if not success:
+                  failed.append(url)
+              time.sleep(0.4)
+          print(f'Available: {count}/{len(urls)}')
+          if failed:
+              print('Unavailable URLs:', *failed, sep='\n')
+          pathlib.Path('image-import-report.json').write_text(json.dumps({'available':count,'total':len(urls),'failed':failed},ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - name: Commit available images
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add image-import-report.json
+          if [ -d assets/official ]; then git add assets/official; fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Import permitted official image files"
+            git push origin HEAD
+          fi
